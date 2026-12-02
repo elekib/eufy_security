@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 import traceback
 
 from haffmpeg.camera import CameraMjpeg
@@ -12,7 +13,7 @@ from homeassistant.components import ffmpeg
 from homeassistant.components.camera import Camera, CameraEntityFeature
 from homeassistant.components.ffmpeg import DATA_FFMPEG
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers.aiohttp_client import async_aiohttp_proxy_stream
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -26,10 +27,16 @@ from .eufy_security_api.camera import (
     StreamProvider,
     StreamStatus,
 )
+from .eufy_security_api.exceptions import FailedCommandException
 from .eufy_security_api.metadata import Metadata
 from .eufy_security_api.util import wait_for_value_to_equal
 
 _LOGGER: logging.Logger = logging.getLogger(__package__)
+
+# minimum time between two automatic still refreshes of one camera (one short P2P stream each)
+STILL_REFRESH_COOLDOWN_SECONDS = 300
+# how long to wait for a real event picture after motion before falling back to a stream frame
+STILL_REFRESH_WAIT_SECONDS = 15
 
 
 async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
@@ -46,6 +53,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
     # register entity level services
     platform = entity_platform.async_get_current_platform()
     platform.async_register_entity_service("generate_image", {}, "_generate_image")
+    platform.async_register_entity_service("refresh_still", {}, "_refresh_still")
     platform.async_register_entity_service("start_p2p_livestream", {}, "_start_livestream")
     platform.async_register_entity_service("stop_p2p_livestream", {}, "_stop_livestream")
     platform.async_register_entity_service("start_rtsp_livestream", {}, "_start_rtsp_livestream")
@@ -81,6 +89,11 @@ class EufySecurityCamera(Camera, EufySecurityEntity):
         self._last_image = None
         if self.product.picture_base64 is not None:
             self._last_image = self.product.picture_bytes
+        self._last_picture_updated = self.product.image_last_updated
+
+        # still refresh from a short stream, for cameras that never deliver an event picture
+        self._still_refresh_task: asyncio.Task | None = None
+        self._last_still_refresh: float = 0.0
 
         # ffmpeg entities
         self.ffmpeg = self.coordinator.hass.data[DATA_FFMPEG]
@@ -88,6 +101,12 @@ class EufySecurityCamera(Camera, EufySecurityEntity):
     async def stream_source(self) -> str:
         if self.is_streaming is False:
             return None
+        if self.product.stream_provider == StreamProvider.P2P:
+            # go2rtc's RTSP server answers 404 until this start's push reaches it; past the bound the source is returned anyway
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.product.p2p_streamer.wait_until_ready(), STREAM_TIMEOUT_SECONDS)
+            if self.is_streaming is False or self.product.stop_requested is True:
+                return None
         return self.product.stream_url
 
     async def handle_async_mjpeg_stream(self, request):
@@ -121,9 +140,63 @@ class EufySecurityCamera(Camera, EufySecurityEntity):
         await self.async_camera_image()
 
     async def _stop_hass_streaming(self):
-        if self.stream is not None:
-            await self.stream.stop()
-            self.stream = None
+        stream, self.stream = self.stream, None
+        if stream is not None:
+            await stream.stop()
+
+    def _p2p_stream_ended(self) -> bool:
+        # stopped with no restart coming (a user stop, another camera's start on the station, a failed auto-restart);
+        # an auto-restart also passes through IDLE and keeps the HA stream, which picks the restarted push up
+        return self.stream is not None and self.product.stream_status == StreamStatus.IDLE and self.product.stop_requested is True
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        if self._p2p_stream_ended() is True:
+            # a stop below this entity (another camera's start) leaves the HA stream retrying the go2rtc source
+            self.hass.async_create_task(self._stop_ended_hass_stream())
+        if self._needs_still_refresh() is True:
+            self._still_refresh_task = self.hass.async_create_task(self._refresh_still_from_stream(wait_for_event_picture=True))
+        super()._handle_coordinator_update()
+
+    def _needs_still_refresh(self) -> bool:
+        # Some cameras (e.g. T8424 floodlight) report motion but never deliver an event picture, so their
+        # still stays empty or stale. For those only, grab one frame from a short P2P stream on motion.
+        if self.product.image_last_updated is not None or self.is_streaming is True:
+            return False
+        properties = self.product.properties or {}
+        if properties.get("motionDetected") is not True and properties.get("personDetected") is not True:
+            return False
+        if self._still_refresh_task is not None and not self._still_refresh_task.done():
+            return False
+        return time.monotonic() - self._last_still_refresh >= STILL_REFRESH_COOLDOWN_SECONDS
+
+    async def _refresh_still_from_stream(self, wait_for_event_picture: bool = False) -> None:
+        """start a short P2P stream, keep one frame as the still image, stop the stream again"""
+        self._last_still_refresh = time.monotonic()
+        if wait_for_event_picture is True:
+            # image_last_updated is None for every camera until its first event picture after a restart,
+            # so give the event picture time to arrive and only stream when it really does not come
+            await asyncio.sleep(STILL_REFRESH_WAIT_SECONDS)
+            if self.product.image_last_updated is not None:
+                _LOGGER.debug(f"refresh_still_from_stream - event picture arrived, skip - {self.product.serial_no}")
+                return
+        if self.is_streaming is True:
+            # a user or another caller is streaming already; the still follows that stream
+            await self.async_camera_image()
+            return
+        _LOGGER.debug(f"refresh_still_from_stream - start - {self.product.serial_no}")
+        try:
+            await self._start_livestream()  # waits for the stream and grabs a frame into _last_image
+        except Exception as ex:  # pylint: disable=broad-except
+            _LOGGER.debug(f"refresh_still_from_stream - start failed - {self.product.serial_no} - {ex}")
+        finally:
+            with contextlib.suppress(Exception):
+                await self._stop_livestream()
+        _LOGGER.debug(f"refresh_still_from_stream - done - {self.product.serial_no} - has image {self._last_image is not None}")
+
+    async def _stop_ended_hass_stream(self):
+        if self._p2p_stream_ended() is True:
+            await self._stop_hass_streaming()
 
     @property
     def is_streaming(self) -> bool:
@@ -141,10 +214,10 @@ class EufySecurityCamera(Camera, EufySecurityEntity):
     async def _get_image_from_stream_url(self, width, height):
         while True:
             result = await ffmpeg.async_get_image(self.hass, await self.stream_source(), width=width, height=height)
-            if result is not None:
+            if result:
                 _LOGGER.debug(f"_get_image_from_stream_url - received {len(result)}")
                 return result
-            _LOGGER.debug(f"_get_image_from_stream_url - is_empty {result is None}")
+            _LOGGER.debug(f"_get_image_from_stream_url - is_empty {result!r}")
             await asyncio.sleep(STREAM_SLEEP_SECONDS)
 
     async def async_camera_image(self, width: int | None = None, height: int | None = None) -> bytes | None:
@@ -153,6 +226,11 @@ class EufySecurityCamera(Camera, EufySecurityEntity):
             with contextlib.suppress(asyncio.TimeoutError):
                 self._last_image = await asyncio.wait_for(self._get_image_from_stream_url(width, height), STREAM_TIMEOUT_SECONDS)
             _LOGGER.debug(f"image 2 - is_empty {self._last_image is None}")
+        elif self.product.picture_base64 is not None and self.product.image_last_updated != self._last_picture_updated:
+            # not streaming: pick up a newer event picture (mirrors image.py) instead of
+            # serving whatever picture existed when the entity was created
+            self._last_image = self.product.picture_bytes
+            self._last_picture_updated = self.product.image_last_updated
 
         _LOGGER.debug(f"async_camera_image 5 - is_empty {self._last_image is None}")
         if self._last_image is not None:
@@ -161,7 +239,19 @@ class EufySecurityCamera(Camera, EufySecurityEntity):
 
     async def _start_livestream(self) -> None:
         """start byte based livestream on camera"""
-        if await self.product.start_livestream() is False:
+        try:
+            result = await self.product.start_livestream()
+        except FailedCommandException as error:
+            # The driver can still hold a running stream while stream_status reads
+            # idle, and a fresh start then fails with "already running". The stream
+            # we asked for exists, so restart it to re-sync the status instead of
+            # failing the service call.
+            if error.error_code != "device_livestream_already_running":
+                raise
+            with contextlib.suppress(FailedCommandException):
+                await self.product.stop_livestream()
+            result = await self.product.start_livestream()
+        if result is False:
             await self._stop_livestream()
         else:
             await self._start_hass_streaming()
@@ -170,7 +260,12 @@ class EufySecurityCamera(Camera, EufySecurityEntity):
     async def _stop_livestream(self) -> None:
         """stop byte based livestream on camera"""
         await self._stop_hass_streaming()
-        await self.product.stop_livestream()
+        try:
+            await self.product.stop_livestream()
+        except FailedCommandException as error:
+            # Stopping a stream that has already ended is the state we wanted.
+            if error.error_code != "device_livestream_not_running":
+                raise
         self.async_write_ha_state()
 
     async def _start_rtsp_livestream(self) -> None:
@@ -241,6 +336,10 @@ class EufySecurityCamera(Camera, EufySecurityEntity):
 
     async def _generate_image(self) -> None:
         await self.async_camera_image()
+
+    async def _refresh_still(self) -> None:
+        """service: refresh the still image from a short P2P stream, now"""
+        await self._refresh_still_from_stream()
 
     async def _async_quick_response(self, voice_id: int) -> None:
         await self.product.quick_response(voice_id)
